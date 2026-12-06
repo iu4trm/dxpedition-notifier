@@ -219,6 +219,10 @@ Text messages use Telegram HTML mode. The maximum chunk size is intentionally 39
 
 Telegram API response or network errors are printed and do not stop the rest of the local run.
 
+#### Planned: continent-specific channels
+
+The current implementation runs for one configured station callsign (`MY_CALLSIGN`, default `IU4TRM`) and sends to one `TELEGRAM_CHAT_ID`. The planned extension keeps this personal mode and adds automatic continent-specific runs for dedicated channels. Each run will use fixed representative coordinates for its continent and send the resulting alerts to that continent's channel. Users will subscribe to the channel they want; the bot will remain a publisher and will not collect callsigns, accept commands, or otherwise interact with subscribers. Multi-continent channel publishing is not implemented yet.
+
 ### CLI Usage
 
 Run a complete monitoring cycle:
@@ -601,6 +605,10 @@ I messaggi sono inviati con HTML Telegram. Il codice suddivide i blocchi limitan
 - `--send-map`: invia `dx_paths_map.png` con `sendPhoto`.
 
 L'implementazione attuale invia la mappa al solo `TELEGRAM_CHAT_ID` configurato. Gli errori HTTP o di rete vengono registrati senza annullare il ciclo locale.
+
+### Canali per continente (pianificato)
+
+L'implementazione attuale usa un solo callsign configurato (`MY_CALLSIGN`, predefinito `IU4TRM`) e invia a un solo `TELEGRAM_CHAT_ID`. L'estensione pianificata manterrà questa modalità personale e aggiungerà elaborazioni automatiche per continente, ciascuna con coordinate rappresentative fisse e un canale dedicato. Gli utenti seguiranno il canale di loro interesse; il bot resterà un semplice publisher, senza raccogliere callsign, accettare comandi o interagire in altro modo con gli iscritti. La pubblicazione multi-continente non è ancora implementata.
 
 ## Utilizzo CLI
 
