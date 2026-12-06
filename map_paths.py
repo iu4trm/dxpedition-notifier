@@ -686,22 +686,24 @@ def send_photo_to_chats(
     bot_token: str,
     chat_ids: list[str],
     silent: bool = False,
-) -> None:
-    """Invia il PNG generato tramite Telegram sendPhoto verso una lista di chat_id."""
+) -> bool:
+    """Invia il PNG alle chat e restituisce True se tutti gli invii riescono."""
     if (
         not image_path
         or not os.path.exists(image_path)
         or not bot_token
         or not chat_ids
     ):
-        return
+        return False
 
     url = f"https://api.telegram.org/bot{bot_token}/sendPhoto"
+    success = True
     for cid in chat_ids:
         try:
             with open(image_path, "rb") as fh:
-                resp = request_with_retry(
-                    lambda: requests.post(
+                def send_photo():
+                    fh.seek(0)
+                    return requests.post(
                         url,
                         data={
                             "chat_id": cid,
@@ -711,9 +713,14 @@ def send_photo_to_chats(
                         },
                         files={"photo": ("dx_paths.png", fh, "image/png")},
                         timeout=20,
-                    ),
+                    )
+
+                resp = request_with_retry(
+                    send_photo,
                     attempts=3,
                 )
             resp.raise_for_status()
-        except requests.RequestException as err:
-            print(f"Avviso Telegram (sendPhoto) verso {cid}: {err}")
+        except (OSError, requests.RequestException) as err:
+            print(f"Avviso Telegram (sendPhoto) verso {cid}: {type(err).__name__}")
+            success = False
+    return success

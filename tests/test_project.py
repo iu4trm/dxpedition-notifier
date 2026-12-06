@@ -253,6 +253,7 @@ def test_private_reports_are_independent_and_use_continent_coordinates(monkeypat
     responses = []
     reports = []
     fetches = []
+    maps = []
     monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append((chat_id, text)))
     monkeypatch.setattr(main, "fetch_dxc_spots", lambda call: fetches.append(call) or [spot])
     monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
@@ -263,6 +264,18 @@ def test_private_reports_are_independent_and_use_continent_coordinates(monkeypat
         main, "send_telegram_alerts",
         lambda matches, callsign, continent, **kwargs: reports.append((matches, callsign, continent, kwargs)),
     )
+    def fake_map(matches, continent, out_path, reference_coords):
+        with open(out_path, "wb") as handle:
+            handle.write(b"map")
+        return out_path
+
+    def fake_photo(**kwargs):
+        maps.append(kwargs)
+        assert os.path.exists(kwargs["image_path"])
+        return True
+
+    monkeypatch.setattr(main, "_update_local_map", fake_map)
+    monkeypatch.setattr(main, "send_photo_to_chats", fake_photo)
 
     telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "text": "iu4trm"})
     telegram_bot.handle_message({"chat": {"id": 202, "type": "private"}, "text": "dl1abc"})
@@ -273,6 +286,84 @@ def test_private_reports_are_independent_and_use_continent_coordinates(monkeypat
     assert [entry[3]["chat_id"] for entry in reports] == ["101", "202"]
     assert all(len(entry[0]) == 1 for entry in reports)
     assert all(entry[3]["reference_coords"] == main.CONTINENT_REFERENCE_COORDS["EU"] for entry in reports)
+    assert [entry["chat_ids"] for entry in maps] == [["101"], ["202"]]
+    assert maps[0]["image_path"] != maps[1]["image_path"]
+    assert all(not os.path.exists(entry["image_path"]) for entry in maps)
+
+
+def test_private_report_renders_real_map_with_continent_reference(monkeypatch):
+    spot = {
+        "spotter": "DL1ABC", "dx_call": "K1ABC", "dx_continent": "NA",
+        "dx_locator": "FN31PR", "comment": "UP", "utc": "", "band": "20M",
+        "freq": "14200", "dxcc_entity": "",
+    }
+    rendered = []
+    photos = []
+    real_render = main.render_paths_map
+    assert real_render is not None
+
+    def render(*args, **kwargs):
+        rendered.append(kwargs)
+        return real_render(*args, **kwargs)
+
+    def send_photo(**kwargs):
+        with open(kwargs["image_path"], "rb") as handle:
+            assert handle.read(8) == b"\x89PNG\r\n\x1a\n"
+        photos.append(kwargs)
+        return True
+
+    monkeypatch.setenv("MY_QTH_LOCATOR", "JN45AB")
+    monkeypatch.setattr(telegram_bot, "_send", lambda *args: None)
+    monkeypatch.setattr(main, "fetch_dxc_spots", lambda _: [spot])
+    monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
+    monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
+    monkeypatch.setattr(main, "REQUIRE_HOME_CONTINENT_SPOTTER", True)
+    monkeypatch.setattr(main, "TELEGRAM_NOTIFY_MODE", "HIGH_AND_NORMAL")
+    monkeypatch.setattr(main, "send_telegram_alerts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "render_paths_map", render)
+    monkeypatch.setattr(main, "send_photo_to_chats", send_photo)
+
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "text": "IU4TRM"})
+
+    assert rendered[0]["home_coords"] == main.CONTINENT_REFERENCE_COORDS["EU"]
+    assert rendered[0]["home_locator"] == ""
+    assert photos[0]["chat_ids"] == ["101"]
+    assert not os.path.exists(photos[0]["image_path"])
+
+
+@pytest.mark.parametrize("map_available", [False, True])
+def test_private_report_notifies_map_failure(monkeypatch, map_available):
+    responses = []
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append(text))
+    monkeypatch.setattr(main, "fetch_dxc_spots", lambda _: [])
+    monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
+    monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
+    monkeypatch.setattr(main, "_collect_new_matches", lambda *args: ([({}, "HIGH", "")], 0))
+    monkeypatch.setattr(main, "send_telegram_alerts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "_update_local_map", lambda *args, **kwargs: "map.png" if map_available else None)
+    monkeypatch.setattr(main, "send_photo_to_chats", lambda **kwargs: False)
+
+    telegram_bot.handle_message({"chat": {"id": 1, "type": "private"}, "text": "IU4TRM"})
+
+    assert "map" in responses[-1].lower()
+    assert "unavailable" in responses[-1] if not map_available else "could not be sent" in responses[-1]
+
+
+def test_send_photo_retries_with_complete_file(monkeypatch, tmp_path):
+    path = tmp_path / "map.png"
+    path.write_bytes(b"map content")
+    attempts = []
+
+    def post(url, *, data, files, timeout):
+        attempts.append(files["photo"][1].read())
+        if len(attempts) == 1:
+            raise main.requests.ConnectionError("offline")
+        return SimpleNamespace(raise_for_status=lambda: None)
+
+    monkeypatch.setattr(map_paths.requests, "post", post)
+    monkeypatch.setattr("project_utils.time.sleep", lambda _: None)
+    assert map_paths.send_photo_to_chats(str(path), "caption", "token", ["1"])
+    assert attempts == [b"map content", b"map content"]
 
 
 @pytest.mark.parametrize("text", ["hello", "Q1ZZ"])

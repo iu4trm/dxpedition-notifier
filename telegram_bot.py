@@ -1,4 +1,6 @@
+import os
 import re
+import tempfile
 import time
 
 import requests
@@ -76,7 +78,7 @@ def handle_message(message: dict) -> None:
         chat_id,
     )
     if not matches:
-        _send("No matching DX spots are available right now.", chat_id)
+        _send("No matching DX spots are available right now, so no map can be generated.", chat_id)
         return
     main.send_telegram_alerts(
         matches,
@@ -87,6 +89,29 @@ def handle_message(message: dict) -> None:
         prop=prop,
         reference_coords=coords,
     )
+    try:
+        with tempfile.TemporaryDirectory(prefix="dx-report-") as directory:
+            map_path = main._update_local_map(
+                matches,
+                continent,
+                out_path=os.path.join(directory, "map.png"),
+                reference_coords=coords,
+            )
+            if not map_path or main.send_photo_to_chats is None:
+                _send("The map is unavailable; no destination could be mapped or map generation failed.", chat_id)
+                return
+            sent = main.send_photo_to_chats(
+                image_path=map_path,
+                caption=f"DX paths for <code>{main._esc(callsign)}</code> ({continent}); approximate continental reference.",
+                bot_token=main.TELEGRAM_BOT_TOKEN,
+                chat_ids=[str(chat_id)],
+                silent=main.TELEGRAM_SILENT,
+            )
+            if not sent:
+                _send("The map could not be sent. Please try again later.", chat_id)
+    except OSError as err:
+        print(f"Warning: map storage failed ({type(err).__name__}).")
+        _send("The map could not be generated. Please try again later.", chat_id)
 
 
 def run() -> None:

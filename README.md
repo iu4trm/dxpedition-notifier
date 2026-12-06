@@ -248,6 +248,8 @@ The separate, continuously running `telegram_bot.py` process uses the same `TELE
 
 Reports are sent only to the requesting private chat. The service does not maintain a user registry or report history; chat history is managed by Telegram. It derives the continent from the callsign and uses fixed continental reference coordinates, not the user's actual locator. Unknown prefixes are rejected. The existing spot filters and notification priority settings apply.
 
+When matching spots have resolvable destinations, the report also includes a paths map sent only to that private chat. If there are no matching spots, no destinations can be mapped, or map generation or delivery fails, the bot reports that the map is unavailable.
+
 Run only one instance of this service for the bot token. It uses Telegram long polling and cannot run while a webhook or another polling consumer is active. The existing scheduled `main.py` monitor must continue separately for personal and channel notifications.
 
 #### Managing the macOS bot service
@@ -708,6 +710,8 @@ Le etichette generate nei messaggi dei canali sono in inglese; i commenti degli 
 Il processo separato sempre attivo `telegram_bot.py` usa lo stesso `TELEGRAM_BOT_TOKEN`. In chat privata l'utente può inviare `/start` oppure il proprio callsign. Ogni callsign produce un report aggiornato una tantum, senza iscrivere l'utente alle notifiche automatiche; per queste può iscriversi separatamente al canale del proprio continente.
 
 Il report viene inviato solo alla chat privata richiedente. Il servizio non mantiene un registro degli utenti né una cronologia dei report: la cronologia della chat è gestita da Telegram. Il continente è ricavato dal callsign e la propagazione usa coordinate continentali indicative, non il locator reale dell'utente. I prefissi sconosciuti vengono rifiutati. Si applicano i filtri spot e le priorità di notifica esistenti.
+
+Quando gli spot trovati hanno destinazioni individuabili, il report comprende anche una mappa delle tratte, inviata solo alla chat privata richiedente. Se non ci sono spot, nessuna destinazione è mappabile oppure la generazione o l'invio falliscono, il bot segnala che la mappa non è disponibile.
 
 Avviare una sola istanza del servizio per token: usa il long polling Telegram, incompatibile con un webhook o un altro processo che riceva gli aggiornamenti. Il monitor periodico `main.py` deve continuare separatamente per le notifiche personali e dei canali.
 
