@@ -43,6 +43,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOTENV_FILE = os.path.join(BASE_DIR, ".env")
 LOCAL_DXPED_FILE = os.path.join(BASE_DIR, "dxpeditions.json")
 SEEN_SPOTS_FILE = os.path.join(BASE_DIR, "seen_spots.json")
+SEEN_CONTINENT_SPOTS_FILE = os.path.join(BASE_DIR, "seen_continent_spots.json")
 
 
 def _load_dotenv(dotenv_path: str = DOTENV_FILE) -> None:
@@ -81,6 +82,7 @@ REQUIRE_HOME_CONTINENT_SPOTTER = APP_CONFIG.require_home_spotter
 TELEGRAM_NOTIFY_MODE = APP_CONFIG.telegram_notify_mode
 TELEGRAM_BOT_TOKEN = APP_CONFIG.telegram_bot_token
 TELEGRAM_CHAT_ID = APP_CONFIG.telegram_chat_id
+TELEGRAM_CONTINENT_CHAT_IDS = APP_CONFIG.telegram_continent_chat_ids
 TELEGRAM_SILENT = APP_CONFIG.telegram_silent
 
 # Identità della stazione di default da .env / ambiente
@@ -435,6 +437,41 @@ def _build_spot_dedup_key(spot: dict) -> str:
         return f"{call}|{spot['freq']}"
 
 
+def _collect_new_matches(
+    spots: list[dict],
+    dxpeditions: list[dict],
+    home_continent: str,
+    seen_spots: dict[str, float],
+    now_ts: float,
+    dedup_scope: str | None = None,
+) -> tuple[list[tuple[dict, str, str]], int]:
+    new_matches = []
+    skipped_duplicates = 0
+
+    for spot in spots:
+        matched, priority, reason = evaluate_spot(
+            spot,
+            dxpeditions,
+            home_continent=home_continent,
+            require_home_spotter=REQUIRE_HOME_CONTINENT_SPOTTER,
+        )
+        if not matched:
+            continue
+
+        dedup_key = _build_spot_dedup_key(spot)
+        if dedup_scope:
+            dedup_key = f"{dedup_scope}|{dedup_key}"
+        if dedup_key in seen_spots:
+            skipped_duplicates += 1
+            continue
+
+        seen_spots[dedup_key] = now_ts
+        new_matches.append((spot, priority, reason))
+
+    new_matches.sort(key=lambda item: 0 if item[1] == "HIGH" else 1)
+    return new_matches, skipped_duplicates
+
+
 def load_seen_spots(path: str = SEEN_SPOTS_FILE, window_minutes: int = DEDUP_WINDOW_MINUTES) -> dict[str, float]:
     """Carica le chiavi già notificate e ripulisce quelle scadute oltre la finestra temporale."""
     if not os.path.exists(path):
@@ -485,29 +522,50 @@ def _format_notification_timestamp(dt: datetime.datetime | None = None) -> str:
     return f"{local_str} ({utc_str})"
 
 
-def _get_path_note(spot: dict, prop: dict | None, home_continent: str) -> str:
+def _get_path_note(
+    spot: dict,
+    prop: dict | None,
+    home_continent: str,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     if assess_path_for_spot is None:
         return ""
     try:
-        return assess_path_for_spot(spot, prop, home_continent)
+        return assess_path_for_spot(spot, prop, home_continent, reference_coords=reference_coords)
     except Exception:
         return ""
 
 
-def _render_prop_log(prop: dict | None, home_continent: str) -> str:
+def _render_prop_log(
+    prop: dict | None,
+    home_continent: str,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     if not prop or format_prop_log is None:
         return ""
     try:
-        return format_prop_log(prop, home_continent=home_continent)
+        return format_prop_log(
+            prop,
+            home_continent=home_continent,
+            reference_coords=reference_coords,
+        )
     except TypeError:
         return format_prop_log(prop)
 
 
-def _render_prop_telegram(prop: dict | None, home_continent: str) -> str:
+def _render_prop_telegram(
+    prop: dict | None,
+    home_continent: str,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     if not prop or format_prop_telegram_html is None:
         return ""
     try:
-        return format_prop_telegram_html(prop, home_continent=home_continent)
+        return format_prop_telegram_html(
+            prop,
+            home_continent=home_continent,
+            reference_coords=reference_coords,
+        )
     except TypeError:
         return format_prop_telegram_html(prop)
 
@@ -538,14 +596,19 @@ def _update_local_map(
     matches: list[tuple[dict, str, str]],
     home_continent: str,
     out_path: str = DEFAULT_MAP_OUT,
+    reference_coords: tuple[float, float] | None = None,
 ) -> str | None:
     """Genera la mappa PNG in locale se ci sono nuovi match; restituisce il percorso o None."""
     if not matches or render_paths_map is None:
         return None
-    home_coords = _resolve_home_coords(home_continent)
+    home_coords = reference_coords or _resolve_home_coords(home_continent)
     if not home_coords:
         return None
-    home_locator = normalize_locator(os.getenv("MY_QTH_LOCATOR") or os.getenv("MY_LOCATOR", "")) or ""
+    home_locator = (
+        normalize_locator(os.getenv("MY_QTH_LOCATOR") or os.getenv("MY_LOCATOR", "")) or ""
+        if reference_coords is None
+        else ""
+    )
     try:
         return render_paths_map(
             matches,
@@ -564,14 +627,20 @@ def _format_telegram_message(
     home_continent: str,
     sent_at_label: str | None,
     prop: dict | None = None,
+    reference_coords: tuple[float, float] | None = None,
 ) -> str:
     """Formatta i nuovi spot in uno o più messaggi leggibili su Telegram."""
     ts_label = sent_at_label or _format_notification_timestamp()
+    sent_label = "Sent" if not callsign else "Inviato"
     lines = [
-        f"📡 <b>DX Cluster Alert</b> ({_esc(callsign)} / {_esc(home_continent)})",
-        f"🗓️ Inviato: <code>{_esc(ts_label)}</code>",
+        (
+            f"📡 <b>DX Cluster Alert</b> ({_esc(callsign)} / {_esc(home_continent)})"
+            if callsign
+            else f"📡 <b>DX Cluster Alert</b> ({_esc(home_continent)})"
+        ),
+        f"🗓️ {sent_label}: <code>{_esc(ts_label)}</code>",
     ]
-    prop_line = _render_prop_telegram(prop, home_continent)
+    prop_line = _render_prop_telegram(prop, home_continent, reference_coords)
     if prop_line:
         lines.append(prop_line)
     lines.append("")
@@ -580,7 +649,7 @@ def _format_telegram_message(
         badge = "🚨 <b>HIGH</b>" if priority == "HIGH" else "🔹 <b>NORMAL</b>"
         entity = spot.get("dxcc_entity") or (get_call_continent(spot["dx_call"]) or "")
         comment = spot.get("comment") or "-"
-        path_note = _get_path_note(spot, prop, home_continent)
+        path_note = _get_path_note(spot, prop, home_continent, reference_coords)
         spot_block = (
             f"{badge} <b>{_esc(spot['dx_call'])}</b> ({_esc(entity)}) — "
             f"<b>{_esc(spot['freq'])} kHz</b> [{_esc(spot['band'])}]\n"
@@ -631,20 +700,39 @@ def send_telegram_test(
     chat_id: str = TELEGRAM_CHAT_ID,
     silent: bool = TELEGRAM_SILENT,
     prop: dict | None = None,
+    reference_coords: tuple[float, float] | None = None,
 ) -> bool:
     """Invia un messaggio di prova per verificare configurazione Telegram."""
     ts_label = _format_notification_timestamp()
+    is_continent_channel = not callsign
     lines = [
         "✅ <b>Test Telegram DX Cluster Monitor</b>",
-        f"Callsign: <code>{_esc(callsign)}</code> ({_esc(home_continent)})",
-        f"Modalità: <code>{_esc(TELEGRAM_NOTIFY_MODE)}</code> | Silenzioso: <code>{silent}</code>",
-        f"🗓️ Inviato: <code>{_esc(ts_label)}</code>",
+        (
+            f"Continent channel: <code>{_esc(home_continent)}</code>"
+            if is_continent_channel
+            else f"Callsign: <code>{_esc(callsign)}</code> ({_esc(home_continent)})"
+        ),
+        (
+            f"Mode: <code>{_esc(TELEGRAM_NOTIFY_MODE)}</code> | Silent: <code>{silent}</code>"
+            if is_continent_channel
+            else f"Modalità: <code>{_esc(TELEGRAM_NOTIFY_MODE)}</code> | Silenzioso: <code>{silent}</code>"
+        ),
+        f"🗓️ {'Sent' if is_continent_channel else 'Inviato'}: <code>{_esc(ts_label)}</code>",
     ]
-    prop_line = _render_prop_telegram(prop, home_continent)
+    prop_line = _render_prop_telegram(prop, home_continent, reference_coords)
     if prop_line:
         lines.append(prop_line)
 
-    ok = _send_telegram_text("\n".join(lines), bot_token=bot_token, chat_id=chat_id, silent=silent)
+    try:
+        ok = _send_telegram_text(
+            "\n".join(lines),
+            bot_token=bot_token,
+            chat_id=chat_id,
+            silent=silent,
+        )
+    except requests.RequestException as err:
+        print(f"Avviso Telegram (sendMessage) verso {chat_id}: {err}")
+        return False
     if ok:
         print("Messaggio di test inviato su Telegram con successo.")
     return ok
@@ -658,6 +746,7 @@ def send_telegram_alerts(
     chat_id: str = TELEGRAM_CHAT_ID,
     silent: bool = TELEGRAM_SILENT,
     prop: dict | None = None,
+    reference_coords: tuple[float, float] | None = None,
 ) -> None:
     """Invia i nuovi match filtrati su Telegram, suddividendo se superano il limite di 4096 caratteri."""
     to_send = [(s, p, r) for (s, p, r) in matches if _should_send_telegram(p)]
@@ -676,7 +765,14 @@ def send_telegram_alerts(
     current_len = 0
 
     for item in to_send:
-        approx_len = len(_format_telegram_message([item], callsign, home_continent, sent_at_label, prop=prop))
+        approx_len = len(_format_telegram_message(
+            [item],
+            callsign,
+            home_continent,
+            sent_at_label,
+            prop=prop,
+            reference_coords=reference_coords,
+        ))
         if current_chunk and (current_len + approx_len) > max_len:
             chunks.append(current_chunk)
             current_chunk = [item]
@@ -689,10 +785,20 @@ def send_telegram_alerts(
         chunks.append(current_chunk)
 
     for idx, chunk in enumerate(chunks, start=1):
-        text = _format_telegram_message(chunk, callsign, home_continent, sent_at_label, prop=prop)
+        text = _format_telegram_message(
+            chunk,
+            callsign,
+            home_continent,
+            sent_at_label,
+            prop=prop,
+            reference_coords=reference_coords,
+        )
         if len(chunks) > 1:
             text = f"<i>Parte {idx}/{len(chunks)}</i>\n\n{text}"
-        _send_telegram_text(text, bot_token=bot_token, chat_id=chat_id, silent=silent)
+        try:
+            _send_telegram_text(text, bot_token=bot_token, chat_id=chat_id, silent=silent)
+        except requests.RequestException as err:
+            print(f"Avviso Telegram (sendMessage) verso {chat_id}: {err}")
 
 
 def main():
@@ -729,14 +835,22 @@ def main():
     print("=" * 56)
 
     if args.test_telegram:
-        send_telegram_test(my_callsign, home_continent, prop=prop)
+        if TELEGRAM_CHAT_ID:
+            send_telegram_test(my_callsign, home_continent, prop=prop)
+        for continent, chat_id in TELEGRAM_CONTINENT_CHAT_IDS.items():
+            send_telegram_test(
+                "",
+                continent,
+                chat_id=chat_id,
+                prop=prop,
+                reference_coords=CONTINENT_REFERENCE_COORDS.get(continent),
+            )
+        if not TELEGRAM_CHAT_ID and not TELEGRAM_CONTINENT_CHAT_IDS:
+            send_telegram_test(my_callsign, home_continent, prop=prop)
         return
 
     dxpeditions, source = load_dxpeditions()
     print(f"Lista DXpedition caricata ({len(dxpeditions)} voci, sorgente: {source}).")
-
-    seen_spots = load_seen_spots(SEEN_SPOTS_FILE, DEDUP_WINDOW_MINUTES)
-    now_ts = time.time()
 
     print(f"Scaricamento spot da {HAMQTH_DXC_URL}...")
     try:
@@ -747,30 +861,16 @@ def main():
 
     print(f"Totale spot ricevuti: {len(spots)}")
 
-    new_matches = []
-    skipped_duplicates = 0
-
-    for spot in spots:
-        matched, priority, reason = evaluate_spot(
-            spot,
-            dxpeditions,
-            home_continent=home_continent,
-            require_home_spotter=REQUIRE_HOME_CONTINENT_SPOTTER,
-        )
-        if not matched:
-            continue
-
-        dedup_key = _build_spot_dedup_key(spot)
-        if dedup_key in seen_spots:
-            skipped_duplicates += 1
-            continue
-
-        seen_spots[dedup_key] = now_ts
-        new_matches.append((spot, priority, reason))
-
+    now_ts = time.time()
+    seen_spots = load_seen_spots(SEEN_SPOTS_FILE, DEDUP_WINDOW_MINUTES)
+    new_matches, skipped_duplicates = _collect_new_matches(
+        spots,
+        dxpeditions,
+        home_continent,
+        seen_spots,
+        now_ts,
+    )
     save_seen_spots(seen_spots, SEEN_SPOTS_FILE)
-
-    new_matches.sort(key=lambda item: 0 if item[1] == "HIGH" else 1)
 
     print(
         f"Spot filtrati nuovi: {len(new_matches)} "
@@ -805,6 +905,62 @@ def main():
                 chat_ids=[TELEGRAM_CHAT_ID] if TELEGRAM_CHAT_ID else [],
                 silent=TELEGRAM_SILENT,
             )
+
+    if TELEGRAM_CONTINENT_CHAT_IDS:
+        continent_seen = load_seen_spots(SEEN_CONTINENT_SPOTS_FILE, DEDUP_WINDOW_MINUTES)
+        continent_matches: dict[str, list[tuple[dict, str, str]]] = {}
+        for continent in TELEGRAM_CONTINENT_CHAT_IDS:
+            matches, skipped = _collect_new_matches(
+                spots,
+                dxpeditions,
+                continent,
+                continent_seen,
+                now_ts,
+                dedup_scope=continent,
+            )
+            continent_matches[continent] = matches
+            print(
+                f"Canale {continent}: {len(matches)} nuovi match "
+                f"(duplicati saltati: {skipped})."
+            )
+        save_seen_spots(continent_seen, SEEN_CONTINENT_SPOTS_FILE)
+
+        for continent, chat_id in TELEGRAM_CONTINENT_CHAT_IDS.items():
+            matches = continent_matches[continent]
+            reference_coords = CONTINENT_REFERENCE_COORDS.get(continent)
+            map_path = None
+            if args.send_map and matches:
+                map_out_path = os.path.join(BASE_DIR, f"dx_paths_map_{continent.lower()}.png")
+                map_path = _update_local_map(
+                    matches,
+                    continent,
+                    out_path=map_out_path,
+                    reference_coords=reference_coords,
+                )
+
+            if args.no_telegram:
+                continue
+
+            send_telegram_alerts(
+                matches,
+                "",
+                continent,
+                chat_id=chat_id,
+                prop=prop,
+                reference_coords=reference_coords,
+            )
+            if args.send_map and map_path and send_photo_to_chats is not None:
+                caption = (
+                    f"🗺️ <b>DX Paths Map</b> ({_esc(continent)}) — "
+                    f"{len(matches)} nuovi match"
+                )
+                send_photo_to_chats(
+                    image_path=map_path,
+                    caption=caption,
+                    bot_token=TELEGRAM_BOT_TOKEN,
+                    chat_ids=[chat_id] if chat_id else [],
+                    silent=TELEGRAM_SILENT,
+                )
 
 
 if __name__ == "__main__":

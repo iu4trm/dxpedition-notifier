@@ -1,8 +1,10 @@
 # File generati a runtime / cache locale
 dxpeditions.json
 seen_spots.json
+seen_continent_spots.json
 prop_cache.json
 dx_paths_map.png
+dx_paths_map_*.png
 world_countries.geojson
 
 # Segreti e configurazioni locali

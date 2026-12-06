@@ -12,6 +12,7 @@ The project is cron-friendly and uses local JSON/cache files instead of a databa
 - Converts MHz-like frequencies to kHz while preserving already-normalized kHz values.
 - Loads and periodically refreshes an NG3K DXpedition cache.
 - Resolves callsign prefixes to continents, with an optional home-continent spotter filter.
+- Processes configured continent channels from one shared HamQTH download, using fixed reference coordinates and separate deduplication state for each continent.
 - Matches complete callsigns, slash-separated callsign segments, aliases, and active date ranges.
 - Supports heuristic `NORMAL` matches for expedition keywords, `UP`, slash callsigns, and foreign-continent DX.
 - Deduplicates notifications by callsign and band or by an approximate 2 kHz frequency bucket.
@@ -29,15 +30,15 @@ On every normal run, `main.py`:
 2. Determines the callsign from `--callsign` or `MY_CALLSIGN`, and derives the home continent.
 3. Loads cached solar data or fetches fresh HamQSL/NOAA XML data.
 4. Loads `dxpeditions.json`, refreshing it from NG3K if missing or older than `MAX_DXPED_AGE_HOURS`.
-5. Downloads and parses HamQTH spots.
-6. Filters spotters, matches DXpeditions, and applies heuristic rules.
-7. Removes entries outside the deduplication window and rejects recently notified keys.
-8. Prints up to 20 new matches, sorted with `HIGH` before `NORMAL`.
-9. Generates `dx_paths_map.png` when a map module and new matches are available.
-10. Sends Telegram text alerts according to `TELEGRAM_NOTIFY_MODE`.
-11. Optionally sends the map PNG when `--send-map` is used.
+5. Downloads and parses HamQTH spots once.
+6. Processes the spots for the personal callsign and each configured continent channel.
+7. Applies continent-specific filtering and deduplication, then sorts new matches with `HIGH` before `NORMAL`.
+8. Prints up to 20 personal matches and logs the count for each configured continent.
+9. Generates the personal map when new matches are available.
+10. Sends Telegram text alerts to the personal chat and configured continent channels.
+11. Optionally sends the relevant map PNGs when `--send-map` is used.
 
-`--test-telegram` performs a Telegram credential test and stops before spot processing. `--no-telegram` suppresses both text and map delivery.
+`--test-telegram` sends a credential test to the personal chat and each configured continent channel, then stops before spot processing. `--no-telegram` suppresses both text and map delivery.
 
 ### Project Files
 
@@ -50,8 +51,10 @@ dxpedition-notifier/
 ├── map_paths.py                 # PIL map, great-circle paths, GeoJSON countries, Telegram photo
 ├── dxpeditions.json             # Generated DXpedition cache
 ├── seen_spots.json              # Deduplication timestamps (gitignored)
+├── seen_continent_spots.json    # Per-continent deduplication timestamps (gitignored)
 ├── prop_cache.json              # Solar data cache (gitignored)
 ├── dx_paths_map.png             # Generated DX paths map (gitignored)
+├── dx_paths_map_*.png           # Optional continent maps (gitignored)
 ├── world_countries.geojson      # Optional local country outlines (gitignored)
 ├── .env                         # Local configuration and secrets (gitignored)
 ├── dx_monitor.log               # Optional cron output (gitignored)
@@ -102,6 +105,13 @@ DEDUP_WINDOW_MINUTES=30
 
 TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_CHAT_ID=your_chat_id
+# Optional: set only the continent channels you want to publish to.
+TELEGRAM_EU_CHAT_ID=
+TELEGRAM_NA_CHAT_ID=
+TELEGRAM_SA_CHAT_ID=
+TELEGRAM_AF_CHAT_ID=
+TELEGRAM_AS_CHAT_ID=
+TELEGRAM_OC_CHAT_ID=
 TELEGRAM_NOTIFY_MODE=HIGH_AND_NORMAL
 TELEGRAM_SILENT=false
 
@@ -118,7 +128,8 @@ PROP_CACHE_MINUTES=45
 | `MAX_DXPED_AGE_HOURS` | `12` | Maximum `dxpeditions.json` age before refreshing NG3K. |
 | `DEDUP_WINDOW_MINUTES` | `30` | Time window for repeated notification suppression. |
 | `TELEGRAM_BOT_TOKEN` | empty | Telegram bot token. |
-| `TELEGRAM_CHAT_ID` | empty | Telegram user, group, or channel ID. |
+| `TELEGRAM_CHAT_ID` | empty | Personal Telegram user, group, or channel ID. |
+| `TELEGRAM_EU_CHAT_ID` etc. | empty | Optional destination IDs for `EU`, `NA`, `SA`, `AF`, `AS`, and `OC` continent channels. Uses the shared bot token. |
 | `TELEGRAM_NOTIFY_MODE` | `HIGH_AND_NORMAL` | `HIGH` for direct DXpedition matches only, or `HIGH_AND_NORMAL` for both priorities. |
 | `TELEGRAM_SILENT` | `false` | Sets Telegram `disable_notification`. |
 | `MY_LAT` | continent reference | Optional station latitude in decimal degrees. |
@@ -178,6 +189,8 @@ The state file `seen_spots.json` stores keys and notification timestamps:
 
 Each run reads and prunes entries whose age exceeds `DEDUP_WINDOW_MINUTES`. New keys are added before Telegram delivery, so repeated spot cycles are suppressed even if delivery fails or Telegram credentials are missing.
 
+Continent-channel keys are stored separately in `seen_continent_spots.json` and scoped by continent. A match sent to one continent therefore does not suppress delivery to another continent or to the personal chat.
+
 ### Propagation
 
 The optional `propagation.py` module:
@@ -189,6 +202,8 @@ The optional `propagation.py` module:
 - Reuses stale cache data when a refresh fails, while preserving an error field.
 - Approximates solar elevation using the station coordinates or continent reference coordinates.
 - Defines grayline as approximately ±6 degrees of solar elevation.
+
+Continent feeds use the fixed reference coordinates `EU (48, 10)`, `NA (40, -98)`, `SA (-15, -60)`, `AF (5, 20)`, `AS (35, 105)`, and `OC (-25, 135)`. These are built into the application; no per-continent latitude/longitude entries are needed in `.env`. They affect propagation and maps, not whether a spot passes the alert filters.
 
 Path assessment is informational and never removes a spot. It distinguishes high bands, mid bands, low bands, intra-continental paths, high-latitude paths, trans-equatorial paths, geomagnetic disturbance, and grayline conditions.
 
@@ -214,14 +229,18 @@ Text messages use Telegram HTML mode. The maximum chunk size is intentionally 39
 - `send_telegram_test()` sends station and propagation details without spot processing.
 - `send_telegram_alerts()` filters `HIGH`/`NORMAL` according to the notify mode and splits long output.
 - `_send_telegram_text()` escapes user/feed fields and posts to `sendMessage`.
-- `--send-map` calls `sendPhoto` for `TELEGRAM_CHAT_ID` only; it does not support multiple chat IDs in the current implementation.
+- `--send-map` sends the personal map to `TELEGRAM_CHAT_ID` and continent-specific maps to configured channel IDs.
 - Silent mode applies to text and photo delivery.
 
 Telegram API response or network errors are printed and do not stop the rest of the local run.
 
-#### Planned: continent-specific channels
+#### Continent-specific channels
 
-The current implementation runs for one configured station callsign (`MY_CALLSIGN`, default `IU4TRM`) and sends to one `TELEGRAM_CHAT_ID`. The planned extension keeps this personal mode and adds automatic continent-specific runs for dedicated channels. Each run will use fixed representative coordinates for its continent and send the resulting alerts to that continent's channel. Users will subscribe to the channel they want; the bot will remain a publisher and will not collect callsigns, accept commands, or otherwise interact with subscribers. Multi-continent channel publishing is not implemented yet.
+The personal mode remains controlled by `MY_CALLSIGN` and `TELEGRAM_CHAT_ID`. To publish continent feeds, set one or more of `TELEGRAM_EU_CHAT_ID`, `TELEGRAM_NA_CHAT_ID`, `TELEGRAM_SA_CHAT_ID`, `TELEGRAM_AF_CHAT_ID`, `TELEGRAM_AS_CHAT_ID`, or `TELEGRAM_OC_CHAT_ID`. The bot must be allowed to post in each configured channel.
+
+The HamQTH spots, DXpedition list, and solar data are loaded once per run. Each configured continent is then evaluated independently with its fixed reference coordinates; messages and optional maps go only to its configured channel. The bot remains a publisher and does not collect callsigns, accept commands, or otherwise interact with subscribers.
+
+Generated channel message labels are in English. Spot comments are forwarded as received from the DX Cluster feed.
 
 ### CLI Usage
 
@@ -404,6 +423,7 @@ Il progetto è adatto a cron e usa file JSON/cache locali senza database esterni
 - Normalizza frequenze MHz in kHz.
 - Aggiorna una cache locale delle DXpedition da NG3K ADXO.
 - Ricava il continente dai prefissi dei nominativi.
+- Elabora i canali continentali configurati partendo da un unico scaricamento HamQTH, con coordinate di riferimento fisse e deduplica separata per continente.
 - Confronta chiamate complete, segmenti slash, alias e date di attività.
 - Produce match `HIGH` e match euristici `NORMAL`.
 - Deduplica per nominativo/banda o frequenza approssimativa.
@@ -422,16 +442,15 @@ A ogni esecuzione normale `main.py`:
 3. determina il continente locale tramite `prefixes.py`;
 4. legge o aggiorna i dati solari;
 5. carica o aggiorna `dxpeditions.json` da NG3K;
-6. scarica gli spot HamQTH;
-7. valuta continente dello spotter, match DXpedition ed euristiche;
-8. elimina duplicati nelle finestre temporali;
-9. ordina i nuovi match, `HIGH` prima di `NORMAL`;
-10. stampa fino a 20 risultati;
-11. genera la mappa se ci sono match e `Pillow` è disponibile;
-12. invia testo Telegram secondo la modalità configurata;
-13. invia facoltativamente la mappa con `--send-map`.
+6. scarica e analizza gli spot HamQTH una sola volta;
+7. elabora gli spot per il callsign personale e per ogni canale continentale configurato;
+8. applica filtri e deduplica indipendenti per continente;
+9. ordina i match, `HIGH` prima di `NORMAL`, e stampa fino a 20 risultati personali;
+10. genera la mappa personale e registra il numero di match per ogni continente;
+11. invia i messaggi alla chat personale e ai canali configurati;
+12. invia facoltativamente le mappe con `--send-map`.
 
-`--test-telegram` verifica Telegram e interrompe il flusso prima degli spot. `--no-telegram` impedisce testo e foto.
+`--test-telegram` invia un test alla chat personale e a ogni canale configurato, poi interrompe il flusso prima degli spot. `--no-telegram` impedisce testo e foto.
 
 ## Struttura del progetto
 
@@ -444,8 +463,10 @@ dxpedition-notifier/
 ├── map_paths.py                 # Mappa PIL, great-circle, GeoJSON e foto Telegram
 ├── dxpeditions.json             # Cache DXpedition generata
 ├── seen_spots.json              # Timestamp deduplicazione (gitignored)
+├── seen_continent_spots.json    # Deduplica separata per continente (gitignored)
 ├── prop_cache.json              # Cache dati solari (gitignored)
 ├── dx_paths_map.png             # Mappa generata (gitignored)
+├── dx_paths_map_*.png           # Mappe continentali opzionali (gitignored)
 ├── world_countries.geojson      # Contorni paese opzionali (gitignored)
 ├── .env                         # Parametri e segreti locali (gitignored)
 ├── dx_monitor.log               # Output cron opzionale (gitignored)
@@ -496,6 +517,13 @@ DEDUP_WINDOW_MINUTES=30
 
 TELEGRAM_BOT_TOKEN=token_del_bot
 TELEGRAM_CHAT_ID=id_chat
+# Facoltativi: configura solo i canali da popolare.
+TELEGRAM_EU_CHAT_ID=
+TELEGRAM_NA_CHAT_ID=
+TELEGRAM_SA_CHAT_ID=
+TELEGRAM_AF_CHAT_ID=
+TELEGRAM_AS_CHAT_ID=
+TELEGRAM_OC_CHAT_ID=
 TELEGRAM_NOTIFY_MODE=HIGH_AND_NORMAL
 TELEGRAM_SILENT=false
 
@@ -512,7 +540,8 @@ PROP_CACHE_MINUTES=45
 | `MAX_DXPED_AGE_HOURS` | `12` | Età massima della cache DXpedition prima del refresh. |
 | `DEDUP_WINDOW_MINUTES` | `30` | Finestra di soppressione delle notifiche ripetute. |
 | `TELEGRAM_BOT_TOKEN` | vuoto | Token del bot Telegram. |
-| `TELEGRAM_CHAT_ID` | vuoto | ID utente, gruppo o canale Telegram. |
+| `TELEGRAM_CHAT_ID` | vuoto | ID della destinazione Telegram personale (utente, gruppo o canale). |
+| `TELEGRAM_EU_CHAT_ID` ecc. | vuoto | ID facoltativi dei canali per `EU`, `NA`, `SA`, `AF`, `AS` e `OC`; usano lo stesso token del bot. |
 | `TELEGRAM_NOTIFY_MODE` | `HIGH_AND_NORMAL` | `HIGH` oppure `HIGH_AND_NORMAL`. |
 | `TELEGRAM_SILENT` | `false` | Imposta le notifiche senza suono. |
 | `MY_LAT` | centro continente | Latitudine facoltativa in gradi decimali. |
@@ -567,6 +596,8 @@ I continenti riconosciuti sono `EU`, `NA`, `SA`, `AF`, `AS` e `OC`. Un callsign 
 
 All'avvio vengono rimossi gli elementi più vecchi della finestra `DEDUP_WINDOW_MINUTES`. Le chiavi sono registrate prima dell'invio Telegram, quindi rimangono deduplicate anche in caso di errore di rete o credenziali mancanti.
 
+Le chiavi dei canali continentali sono salvate separatamente in `seen_continent_spots.json` e includono il continente: una notifica a un canale non impedisce l'invio a un altro continente o alla chat personale.
+
 ## Propagazione
 
 Il modulo opzionale `propagation.py`:
@@ -577,6 +608,8 @@ Il modulo opzionale `propagation.py`:
 - usa una cache precedente come fallback in caso di refresh fallito;
 - calcola un'elevazione approssimata del Sole alle coordinate locali;
 - considera la grayline quando l'elevazione è vicina a ±6°.
+
+I feed continentali usano coordinate fisse già definite nel programma: `EU (48, 10)`, `NA (40, -98)`, `SA (-15, -60)`, `AF (5, 20)`, `AS (35, 105)` e `OC (-25, 135)`. Non occorre aggiungere latitudine/longitudine per ogni continente nel `.env`. Le coordinate servono per propagazione e mappe, non determinano se uno spot supera i filtri.
 
 La valutazione distingue bande alte, medie e basse, tratte intracontinentali, geomagnetiche disturbate, trans-equatoriali e ad alta latitudine. È informativa e non esclude gli spot.
 
@@ -602,13 +635,17 @@ I messaggi sono inviati con HTML Telegram. Il codice suddivide i blocchi limitan
 - `HIGH_AND_NORMAL`: entrambi i livelli.
 - `TELEGRAM_SILENT=true`: aggiunge `disable_notification`.
 - `--test-telegram`: verifica il bot senza leggere gli spot.
-- `--send-map`: invia `dx_paths_map.png` con `sendPhoto`.
+- `--send-map`: invia la mappa personale e le mappe continentali ai rispettivi ID configurati.
 
-L'implementazione attuale invia la mappa al solo `TELEGRAM_CHAT_ID` configurato. Gli errori HTTP o di rete vengono registrati senza annullare il ciclo locale.
+Gli errori HTTP o di rete vengono registrati senza annullare il ciclo locale.
 
-### Canali per continente (pianificato)
+### Canali per continente
 
-L'implementazione attuale usa un solo callsign configurato (`MY_CALLSIGN`, predefinito `IU4TRM`) e invia a un solo `TELEGRAM_CHAT_ID`. L'estensione pianificata manterrà questa modalità personale e aggiungerà elaborazioni automatiche per continente, ciascuna con coordinate rappresentative fisse e un canale dedicato. Gli utenti seguiranno il canale di loro interesse; il bot resterà un semplice publisher, senza raccogliere callsign, accettare comandi o interagire in altro modo con gli iscritti. La pubblicazione multi-continente non è ancora implementata.
+La modalità personale resta controllata da `MY_CALLSIGN` e `TELEGRAM_CHAT_ID`. Per pubblicare i feed continentali, configura uno o più ID tra `TELEGRAM_EU_CHAT_ID`, `TELEGRAM_NA_CHAT_ID`, `TELEGRAM_SA_CHAT_ID`, `TELEGRAM_AF_CHAT_ID`, `TELEGRAM_AS_CHAT_ID` e `TELEGRAM_OC_CHAT_ID`. Il bot deve avere il permesso di pubblicare in ciascun canale.
+
+Spot HamQTH, lista DXpedition e dati solari vengono caricati una sola volta per esecuzione. Ogni continente configurato viene poi elaborato indipendentemente usando le proprie coordinate di riferimento fisse; messaggi e mappe opzionali vanno solo al relativo canale. Il bot resta un publisher: non raccoglie callsign, non accetta comandi e non interagisce con gli iscritti.
+
+Le etichette generate nei messaggi dei canali sono in inglese; i commenti degli spot vengono inoltrati nella lingua originale del feed.
 
 ## Utilizzo CLI
 

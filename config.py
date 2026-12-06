@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from locators import normalize_locator
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
+CONTINENTS = ("EU", "NA", "SA", "AF", "AS", "OC")
 
 
 def parse_bool(name: str, default: bool) -> bool:
@@ -49,6 +50,7 @@ class AppConfig:
     telegram_notify_mode: str
     telegram_bot_token: str
     telegram_chat_id: str
+    telegram_continent_chat_ids: dict[str, str]
     telegram_silent: bool
     prop_cache_minutes: int
     qth_locator: str
@@ -86,6 +88,11 @@ def load_config() -> AppConfig:
         telegram_notify_mode=notify_mode,
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+        telegram_continent_chat_ids={
+            continent: chat_id
+            for continent in CONTINENTS
+            if (chat_id := os.getenv(f"TELEGRAM_{continent}_CHAT_ID", "").strip())
+        },
         telegram_silent=parse_bool("TELEGRAM_SILENT", False),
         prop_cache_minutes=parse_positive_int("PROP_CACHE_MINUTES", 45),
         qth_locator=qth_locator,

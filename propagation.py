@@ -149,9 +149,10 @@ def is_grayline_window(
     home_continent: str | None,
     dt_utc: datetime.datetime | None = None,
     window_deg: float = 6.0,
+    reference_coords: tuple[float, float] | None = None,
 ) -> tuple[bool, float | None]:
     """Verifica se all'istante UTC indicato il Sole è vicino all'orizzonte (finestra grayline)."""
-    coords = _resolve_reference_coords(home_continent)
+    coords = reference_coords or _resolve_reference_coords(home_continent)
     if not coords:
         return False, None
 
@@ -294,7 +295,12 @@ def _parse_spot_utc_datetime(utc_field: str | None) -> datetime.datetime | None:
     return now_utc.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 
-def assess_path_for_spot(spot: dict, prop: dict | None, home_continent: str | None) -> str:
+def assess_path_for_spot(
+    spot: dict,
+    prop: dict | None,
+    home_continent: str | None,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     """
     Valuta in modo simmetrico e puramente informativo il percorso radio tra home_continent
     e la zona geografica del DX, includendo eventuale finestra grayline.
@@ -305,7 +311,11 @@ def assess_path_for_spot(spot: dict, prop: dict | None, home_continent: str | No
     dx_zone = resolve_spot_zone(spot)
     band = _normalize_band(spot.get("band"))
 
-    home_locator = normalize_locator(os.getenv("MY_QTH_LOCATOR") or os.getenv("MY_LOCATOR", ""))
+    home_locator = (
+        normalize_locator(os.getenv("MY_QTH_LOCATOR") or os.getenv("MY_LOCATOR", ""))
+        if reference_coords is None
+        else None
+    )
     dx_locator = resolve_spot_locator(spot)
     path_label = f"{home}->{dx_zone}" + (f" {band}" if band else "")
     if home_locator:
@@ -315,7 +325,7 @@ def assess_path_for_spot(spot: dict, prop: dict | None, home_continent: str | No
         path_label += f" (-> {dx_locator})"
 
     spot_dt = _parse_spot_utc_datetime(spot.get("utc"))
-    home_coords = _resolve_reference_coords(home)
+    home_coords = reference_coords or _resolve_reference_coords(home)
     dx_coords = maidenhead_to_latlon(dx_locator) if dx_locator else None
 
     home_grayline, home_elev = is_grayline_at_coords(home_coords, dt_utc=spot_dt)
@@ -367,22 +377,30 @@ def assess_path_for_spot(spot: dict, prop: dict | None, home_continent: str | No
     return f"Path {path_label}: intercontinental DX{gl_suffix}"
 
 
-def format_prop_log(prop: dict, home_continent: str | None = None) -> str:
+def format_prop_log(
+    prop: dict,
+    home_continent: str | None = None,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     sfi = prop.get("sfi") if prop.get("sfi") is not None else "-"
     k = prop.get("k_index") if prop.get("k_index") is not None else "-"
     a = prop.get("a_index") if prop.get("a_index") is not None else "-"
     cond = prop.get("condition") or "Unknown"
     mode = "cache" if prop.get("cached") else "live"
-    in_gl, elev = is_grayline_window(home_continent)
+    in_gl, elev = is_grayline_window(home_continent, reference_coords=reference_coords)
     gl_part = f" | Grayline: YES ({elev:+.1f}°)" if (in_gl and elev is not None) else ""
     return f"PROPAGATION [{mode}]: SFI {sfi} | K {k} | A {a} | {cond}{gl_part}"
 
 
-def format_prop_telegram_html(prop: dict, home_continent: str | None = None) -> str:
+def format_prop_telegram_html(
+    prop: dict,
+    home_continent: str | None = None,
+    reference_coords: tuple[float, float] | None = None,
+) -> str:
     sfi = prop.get("sfi") if prop.get("sfi") is not None else "-"
     k = prop.get("k_index") if prop.get("k_index") is not None else "-"
     a = prop.get("a_index") if prop.get("a_index") is not None else "-"
     cond = html.escape(str(prop.get("condition") or "Unknown"), quote=False)
-    in_gl, elev = is_grayline_window(home_continent)
+    in_gl, elev = is_grayline_window(home_continent, reference_coords=reference_coords)
     gl_part = f" | 🌅 Grayline (<code>{elev:+.1f}°</code>)" if (in_gl and elev is not None) else ""
     return f"☀️ Conditions: <b>{cond}</b> (SFI <code>{sfi}</code>, K <code>{k}</code>, A <code>{a}</code>){gl_part}"

@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,189 @@ def test_config_coordinates(monkeypatch):
     monkeypatch.delenv("MY_LON", raising=False)
     with pytest.raises(ValueError, match="MY_LAT and MY_LON"):
         config.load_config()
+
+
+def test_config_continent_chat_ids(monkeypatch):
+    for continent in config.CONTINENTS:
+        monkeypatch.setenv(f"TELEGRAM_{continent}_CHAT_ID", "")
+    monkeypatch.setenv("TELEGRAM_EU_CHAT_ID", " -100123 ")
+
+    app_config = config.load_config()
+
+    assert app_config.telegram_continent_chat_ids == {"EU": "-100123"}
+
+
+def test_every_continent_has_valid_reference_coordinates():
+    assert set(propagation.CONTINENT_REFERENCE_COORDS) == set(config.CONTINENTS)
+    for latitude, longitude in propagation.CONTINENT_REFERENCE_COORDS.values():
+        assert -90 <= latitude <= 90
+        assert -180 <= longitude <= 180
+
+
+def test_continent_dedup_is_independent():
+    spots = [
+        {
+            "spotter": "DL1ABC",
+            "dx_call": "K1ABC",
+            "dx_continent": "NA",
+            "comment": "UP 5",
+            "utc": "",
+            "band": "20M",
+            "freq": "14200",
+            "dxcc_entity": "",
+        },
+        {
+            "spotter": "W1ABC",
+            "dx_call": "K1ABC",
+            "dx_continent": "NA",
+            "comment": "UP 5",
+            "utc": "",
+            "band": "20M",
+            "freq": "14200",
+            "dxcc_entity": "",
+        },
+    ]
+    seen = {}
+
+    eu_matches, eu_duplicates = main._collect_new_matches(
+        spots, [], "EU", seen, 1000, dedup_scope="EU"
+    )
+    na_matches, na_duplicates = main._collect_new_matches(
+        spots, [], "NA", seen, 1000, dedup_scope="NA"
+    )
+    repeated_eu_matches, repeated_eu_duplicates = main._collect_new_matches(
+        spots, [], "EU", seen, 1001, dedup_scope="EU"
+    )
+
+    assert len(eu_matches) == 1
+    assert eu_duplicates == 0
+    assert len(na_matches) == 1
+    assert na_duplicates == 0
+    assert repeated_eu_matches == []
+    assert repeated_eu_duplicates == 1
+
+
+def test_main_fetches_spots_once_and_routes_by_continent(monkeypatch, tmp_path):
+    spots = [
+        {
+            "spotter": "DL1ABC",
+            "dx_call": "K1ABC",
+            "dx_continent": "NA",
+            "comment": "UP 5",
+            "utc": "",
+            "band": "20M",
+            "freq": "14200",
+            "dxcc_entity": "",
+        },
+        {
+            "spotter": "W1ABC",
+            "dx_call": "K1ABC",
+            "dx_continent": "NA",
+            "comment": "UP 5",
+            "utc": "",
+            "band": "20M",
+            "freq": "14200",
+            "dxcc_entity": "",
+        },
+    ]
+    fetch_calls = []
+    deliveries = []
+    map_coordinates = []
+
+    def fake_fetch(callsign):
+        fetch_calls.append(callsign)
+        return spots
+
+    def fake_send(matches, callsign, continent, **kwargs):
+        destination = kwargs.get("chat_id", main.TELEGRAM_CHAT_ID)
+        reference_coords = kwargs.get("reference_coords")
+        deliveries.extend(
+            (match[0]["spotter"], destination, reference_coords)
+            for match in matches
+        )
+
+    def fake_map(*args, **kwargs):
+        map_coordinates.append(kwargs.get("reference_coords"))
+        return None
+
+    monkeypatch.setattr(
+        main,
+        "parse_args",
+        lambda: SimpleNamespace(
+            callsign=None,
+            no_telegram=False,
+            test_telegram=False,
+            send_map=True,
+        ),
+    )
+    monkeypatch.setattr(main, "DEFAULT_CALLSIGN", "IU4TRM")
+    monkeypatch.setattr(main, "TELEGRAM_CHAT_ID", "personal")
+    monkeypatch.setattr(
+        main,
+        "TELEGRAM_CONTINENT_CHAT_IDS",
+        {"EU": "channel-eu", "NA": "channel-na"},
+    )
+    monkeypatch.setattr(main, "SEEN_SPOTS_FILE", str(tmp_path / "personal-seen.json"))
+    monkeypatch.setattr(
+        main,
+        "SEEN_CONTINENT_SPOTS_FILE",
+        str(tmp_path / "continent-seen.json"),
+    )
+    monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
+    monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "test"))
+    monkeypatch.setattr(main, "fetch_dxc_spots", fake_fetch)
+    monkeypatch.setattr(main, "_update_local_map", fake_map)
+    monkeypatch.setattr(main, "send_telegram_alerts", fake_send)
+
+    main.main()
+
+    assert len(fetch_calls) == 1
+    assert deliveries == [
+        ("DL1ABC", "personal", None),
+        ("DL1ABC", "channel-eu", main.CONTINENT_REFERENCE_COORDS["EU"]),
+        ("W1ABC", "channel-na", main.CONTINENT_REFERENCE_COORDS["NA"]),
+    ]
+    assert map_coordinates == [
+        None,
+        main.CONTINENT_REFERENCE_COORDS["EU"],
+        main.CONTINENT_REFERENCE_COORDS["NA"],
+    ]
+
+
+def test_telegram_delivery_error_is_reported_without_raising(monkeypatch, capsys):
+    monkeypatch.setattr(main, "TELEGRAM_NOTIFY_MODE", "HIGH_AND_NORMAL")
+    monkeypatch.setattr(main, "_format_telegram_message", lambda *args, **kwargs: "test")
+
+    def fail_send(*args, **kwargs):
+        raise main.requests.RequestException("network unavailable")
+
+    monkeypatch.setattr(main, "_send_telegram_text", fail_send)
+
+    main.send_telegram_alerts(
+        [({}, "NORMAL", "test")],
+        "",
+        "EU",
+        bot_token="token",
+        chat_id="channel-eu",
+    )
+
+    assert "Avviso Telegram (sendMessage) verso channel-eu" in capsys.readouterr().out
+
+
+def test_continent_telegram_message_uses_english_labels(monkeypatch):
+    monkeypatch.setattr(main, "_format_notification_timestamp", lambda: "2026-12-06")
+    monkeypatch.setattr(main, "_render_prop_telegram", lambda *args, **kwargs: "")
+
+    message = main._format_telegram_message(
+        [],
+        "",
+        "NA",
+        "2026-12-06",
+    )
+
+    assert "DX Cluster Alert</b> (NA)" in message
+    assert "Sent:" in message
+    assert "Inviato:" not in message
 
 
 def test_atomic_json_dump():
