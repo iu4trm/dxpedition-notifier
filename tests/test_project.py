@@ -9,10 +9,24 @@ import config
 import main
 import propagation
 import map_paths
+import qrz_lookup
 import telegram_bot
 from fetch_ng3k_dxpeditions import parse_ng3k_date
 from project_utils import atomic_json_dump
-from locators import maidenhead_to_latlon, normalize_locator, extract_locator
+from locators import (
+    extract_locator,
+    maidenhead_to_latlon,
+    normalize_locator,
+    save_callsign_locator,
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_qrz_lookup(monkeypatch):
+    monkeypatch.setenv("QRZ_USERNAME", "")
+    monkeypatch.setenv("QRZ_PASSWORD", "")
+    monkeypatch.setattr(qrz_lookup, "_SESSION_KEY", None)
+    monkeypatch.setattr(qrz_lookup, "_LOCATOR_CACHE", {})
 
 
 def test_normalize_frequency():
@@ -244,7 +258,7 @@ def test_continent_telegram_message_uses_english_labels(monkeypatch):
     assert "Inviato:" not in message
 
 
-def test_private_reports_are_independent_and_use_continent_coordinates(monkeypatch):
+def test_private_reports_are_independent_and_use_continent_fallback(monkeypatch):
     spot = {
         "spotter": "DL1ABC", "dx_call": "K1ABC", "dx_continent": "NA",
         "comment": "UP", "utc": "", "band": "20M", "freq": "14200",
@@ -255,6 +269,14 @@ def test_private_reports_are_independent_and_use_continent_coordinates(monkeypat
     fetches = []
     maps = []
     monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append((chat_id, text)))
+    for name in (
+        "MY_QTH_LOCATOR",
+        "MY_LOCATOR",
+        "MY_LAT",
+        "MY_LON",
+        "CALLSIGN_LOCATORS_FILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(main, "fetch_dxc_spots", lambda call: fetches.append(call) or [spot])
     monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
     monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
@@ -286,12 +308,24 @@ def test_private_reports_are_independent_and_use_continent_coordinates(monkeypat
     assert [entry[3]["chat_id"] for entry in reports] == ["101", "202"]
     assert all(len(entry[0]) == 1 for entry in reports)
     assert all(entry[3]["reference_coords"] == main.CONTINENT_REFERENCE_COORDS["EU"] for entry in reports)
+    assert all("approximate continental reference" in entry[1] for entry in responses)
     assert [entry["chat_ids"] for entry in maps] == [["101"], ["202"]]
     assert maps[0]["image_path"] != maps[1]["image_path"]
     assert all(not os.path.exists(entry["image_path"]) for entry in maps)
 
 
-def test_private_report_renders_real_map_with_continent_reference(monkeypatch):
+@pytest.mark.parametrize(
+    ("mapped_locator", "qrz_locator", "expected_locator", "expected_label"),
+    [
+        ("", "", "JN45AB", "configured station location"),
+        ("FN31PR", "", "FN31PR", "location associated with your callsign"),
+        ("JN45AB", "FN31PR", "FN31PR", "location associated with your callsign"),
+        ("", "FN31PR", "FN31PR", "location associated with your callsign"),
+    ],
+)
+def test_private_report_uses_call_mapping_or_configured_location_for_map(
+    monkeypatch, tmp_path, mapped_locator, qrz_locator, expected_locator, expected_label
+):
     spot = {
         "spotter": "DL1ABC", "dx_call": "K1ABC", "dx_continent": "NA",
         "dx_locator": "FN31PR", "comment": "UP", "utc": "", "band": "20M",
@@ -299,6 +333,8 @@ def test_private_report_renders_real_map_with_continent_reference(monkeypatch):
     }
     rendered = []
     photos = []
+    responses = []
+    report_coordinates = []
     real_render = main.render_paths_map
     assert real_render is not None
 
@@ -313,22 +349,106 @@ def test_private_report_renders_real_map_with_continent_reference(monkeypatch):
         return True
 
     monkeypatch.setenv("MY_QTH_LOCATOR", "JN45AB")
-    monkeypatch.setattr(telegram_bot, "_send", lambda *args: None)
+    monkeypatch.delenv("MY_LOCATOR", raising=False)
+    monkeypatch.delenv("MY_LAT", raising=False)
+    monkeypatch.delenv("MY_LON", raising=False)
+    locator_map_path = tmp_path / "call-locators.json"
+    locator_map_path.write_text(
+        json.dumps({"IU4TRM": mapped_locator} if mapped_locator else {}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CALLSIGN_LOCATORS_FILE", str(locator_map_path))
+    qrz_lookups = []
+    def fake_qrz_lookup(callsign):
+        qrz_lookups.append(callsign)
+        return qrz_locator
+
+    monkeypatch.setattr(telegram_bot, "resolve_qrz_locator", fake_qrz_lookup)
+    monkeypatch.setattr(
+        telegram_bot, "_send",
+        lambda text, chat_id: responses.append((text, chat_id)),
+    )
     monkeypatch.setattr(main, "fetch_dxc_spots", lambda _: [spot])
     monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
     monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
     monkeypatch.setattr(main, "REQUIRE_HOME_CONTINENT_SPOTTER", True)
     monkeypatch.setattr(main, "TELEGRAM_NOTIFY_MODE", "HIGH_AND_NORMAL")
-    monkeypatch.setattr(main, "send_telegram_alerts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        main, "send_telegram_alerts",
+        lambda *args, **kwargs: report_coordinates.append(kwargs["reference_coords"]),
+    )
     monkeypatch.setattr(main, "render_paths_map", render)
     monkeypatch.setattr(main, "send_photo_to_chats", send_photo)
 
     telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "text": "IU4TRM"})
 
-    assert rendered[0]["home_coords"] == main.CONTINENT_REFERENCE_COORDS["EU"]
+    expected_coords = maidenhead_to_latlon(expected_locator)
+    assert rendered[0]["home_coords"] == expected_coords
     assert rendered[0]["home_locator"] == ""
+    assert report_coordinates == [expected_coords]
+    assert expected_label in responses[0][0]
+    assert "approximate continental reference" not in responses[0][0]
+    assert expected_label in photos[0]["caption"]
+    assert qrz_lookups == ["IU4TRM"]
+    with open(locator_map_path, "r", encoding="utf-8") as handle:
+        saved_mapping = json.load(handle)
+    assert saved_mapping.get("IU4TRM") == (qrz_locator or mapped_locator or None)
     assert photos[0]["chat_ids"] == ["101"]
     assert not os.path.exists(photos[0]["image_path"])
+
+
+def test_qrz_lookup_logs_in_posts_callsign_and_caches_result(monkeypatch):
+    monkeypatch.setenv("QRZ_USERNAME", "radio-user")
+    monkeypatch.setenv("QRZ_PASSWORD", "test-password")
+    monkeypatch.setattr(qrz_lookup, "_SESSION_KEY", None)
+    monkeypatch.setattr(qrz_lookup, "_LOCATOR_CACHE", {})
+    requests_made = []
+
+    class FakeResponse:
+        def __init__(self, content):
+            self.content = content
+
+        def raise_for_status(self):
+            return None
+
+    def fake_post(url, *, data, headers, timeout):
+        requests_made.append((url, dict(data), headers, timeout))
+        if "username" in data:
+            return FakeResponse(
+                b"<QRZDatabase><Session><Key>session-key</Key></Session></QRZDatabase>"
+            )
+        return FakeResponse(
+            b"<QRZDatabase><Callsign><grid>jn54et</grid></Callsign></QRZDatabase>"
+        )
+
+    monkeypatch.setattr(qrz_lookup.requests, "post", fake_post)
+
+    assert qrz_lookup.resolve_qrz_locator("iu4trm") == "JN54ET"
+    assert qrz_lookup.resolve_qrz_locator("IU4TRM") == "JN54ET"
+    assert len(requests_made) == 2
+    assert requests_made[0][1]["password"] == "test-password"
+    assert requests_made[1][1] == {"s": "session-key", "callsign": "IU4TRM"}
+
+
+def test_save_callsign_locator_preserves_existing_entries(tmp_path):
+    mapping_path = tmp_path / "callsigns.json"
+    mapping_path.write_text(json.dumps({"IU4TRM": "JN54ET"}), encoding="utf-8")
+
+    save_callsign_locator("iu4abc", "jn54et", str(mapping_path))
+
+    assert json.loads(mapping_path.read_text(encoding="utf-8")) == {
+        "IU4TRM": "JN54ET",
+        "IU4ABC": "JN54ET",
+    }
+
+
+def test_save_callsign_locator_rejects_invalid_locator(tmp_path):
+    mapping_path = tmp_path / "callsigns.json"
+
+    with pytest.raises(ValueError, match="valid callsign"):
+        save_callsign_locator("IU4ABC", "not-a-locator", str(mapping_path))
+
+    assert not mapping_path.exists()
 
 
 @pytest.mark.parametrize("map_available", [False, True])

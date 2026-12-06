@@ -2,6 +2,8 @@ import json
 import os
 import re
 
+from project_utils import atomic_json_dump
+
 LOCATOR_PATTERN = re.compile(
     r"(?<![A-Z0-9])([A-R]{2}[0-9]{2}(?:[A-X]{2}(?:[0-9]{2})?)?)(?![A-Z0-9])",
     re.IGNORECASE,
@@ -56,12 +58,22 @@ def extract_locator(text: str | None) -> str:
     return normalized[0] if normalized else ""
 
 
+def _callsign_locator_map_path(mapping_path: str | None = None) -> str:
+    path = mapping_path or os.getenv("CALLSIGN_LOCATORS_FILE", "")
+    if not path:
+        return ""
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+    return path
+
+
 def resolve_callsign_locator(callsign: str, mapping_path: str | None = None) -> str:
     """Resolve an exact callsign or slash segment through an optional JSON map."""
     if not callsign:
         return ""
 
-    path = mapping_path or os.getenv("CALLSIGN_LOCATORS_FILE", "")
+    path = _callsign_locator_map_path(mapping_path)
     if not path or not os.path.exists(path):
         return ""
 
@@ -81,6 +93,38 @@ def resolve_callsign_locator(callsign: str, mapping_path: str | None = None) -> 
         if value:
             return value
     return ""
+
+
+def save_callsign_locator(
+    callsign: str,
+    locator: str,
+    mapping_path: str | None = None,
+) -> None:
+    """Persist a validated callsign locator in the configured JSON map."""
+    call = callsign.strip().upper()
+    normalized_locator = normalize_locator(locator)
+    if not call or not normalized_locator:
+        raise ValueError("A valid callsign and Maidenhead locator are required")
+
+    path = _callsign_locator_map_path(mapping_path)
+    if not path:
+        raise ValueError("CALLSIGN_LOCATORS_FILE is not configured")
+
+    mapping = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, json.JSONDecodeError) as err:
+            raise ValueError("Could not read the callsign locator map") from err
+        if not isinstance(data, dict):
+            raise ValueError("Callsign locator map must contain a JSON object")
+        mapping = data
+
+    if normalize_locator(str(mapping.get(call, ""))) == normalized_locator:
+        return
+    mapping[call] = normalized_locator
+    atomic_json_dump(mapping, path, ensure_ascii=False)
 
 
 def resolve_spot_locator(spot: dict) -> str:

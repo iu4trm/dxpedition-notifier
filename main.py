@@ -10,7 +10,13 @@ import time
 import requests
 
 from config import load_config
-from locators import extract_locator, maidenhead_to_latlon, normalize_locator
+from locators import (
+    extract_locator,
+    maidenhead_to_latlon,
+    normalize_locator,
+    resolve_callsign_locator,
+    save_callsign_locator,
+)
 from prefixes import get_call_continent
 from project_utils import atomic_json_dump, load_dotenv, request_with_retry
 
