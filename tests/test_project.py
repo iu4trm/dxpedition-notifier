@@ -9,6 +9,7 @@ import config
 import main
 import propagation
 import map_paths
+import telegram_bot
 from fetch_ng3k_dxpeditions import parse_ng3k_date
 from project_utils import atomic_json_dump
 from locators import maidenhead_to_latlon, normalize_locator, extract_locator
@@ -241,6 +242,92 @@ def test_continent_telegram_message_uses_english_labels(monkeypatch):
     assert "DX Cluster Alert</b> (NA)" in message
     assert "Sent:" in message
     assert "Inviato:" not in message
+
+
+def test_private_reports_are_independent_and_use_continent_coordinates(monkeypatch):
+    spot = {
+        "spotter": "DL1ABC", "dx_call": "K1ABC", "dx_continent": "NA",
+        "comment": "UP", "utc": "", "band": "20M", "freq": "14200",
+        "dxcc_entity": "",
+    }
+    responses = []
+    reports = []
+    fetches = []
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append((chat_id, text)))
+    monkeypatch.setattr(main, "fetch_dxc_spots", lambda call: fetches.append(call) or [spot])
+    monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
+    monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
+    monkeypatch.setattr(main, "REQUIRE_HOME_CONTINENT_SPOTTER", True)
+    monkeypatch.setattr(main, "TELEGRAM_NOTIFY_MODE", "HIGH_AND_NORMAL")
+    monkeypatch.setattr(
+        main, "send_telegram_alerts",
+        lambda matches, callsign, continent, **kwargs: reports.append((matches, callsign, continent, kwargs)),
+    )
+
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "text": "iu4trm"})
+    telegram_bot.handle_message({"chat": {"id": 202, "type": "private"}, "text": "dl1abc"})
+    telegram_bot.handle_message({"chat": {"id": 303, "type": "group"}, "text": "IU4TRM"})
+
+    assert fetches == ["DXReport", "DXReport"]
+    assert [entry[0] for entry in responses] == [101, 202]
+    assert [entry[3]["chat_id"] for entry in reports] == ["101", "202"]
+    assert all(len(entry[0]) == 1 for entry in reports)
+    assert all(entry[3]["reference_coords"] == main.CONTINENT_REFERENCE_COORDS["EU"] for entry in reports)
+
+
+@pytest.mark.parametrize("text", ["hello", "Q1ZZ"])
+def test_private_report_rejects_invalid_or_unknown_callsign(monkeypatch, text):
+    responses = []
+    monkeypatch.setattr(telegram_bot, "_send", lambda message, chat_id: responses.append(message))
+    monkeypatch.setattr(main, "fetch_dxc_spots", lambda _: pytest.fail("unexpected feed request"))
+
+    telegram_bot.handle_message({"chat": {"id": 1, "type": "private"}, "text": text})
+
+    assert len(responses) == 1
+    assert "callsign" in responses[0].lower() or "continent" in responses[0].lower()
+
+
+def test_private_report_empty_and_feed_error(monkeypatch):
+    responses = []
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append(text))
+    monkeypatch.setattr(main, "fetch_dxc_spots", lambda _: [])
+    monkeypatch.setattr(main, "load_dxpeditions", lambda: ([], "local-file"))
+    monkeypatch.setattr(main, "get_propagation_summary", lambda: None)
+    message = {"chat": {"id": 1, "type": "private"}, "text": "IU4TRM"}
+
+    telegram_bot.handle_message(message)
+    assert "No matching" in responses[-1]
+
+    def fail_fetch(_):
+        raise main.requests.RequestException("offline")
+
+    monkeypatch.setattr(main, "fetch_dxc_spots", fail_fetch)
+    telegram_bot.handle_message(message)
+    assert "unavailable" in responses[-1]
+
+
+def test_bot_polls_and_acknowledges_updates(monkeypatch):
+    offsets = []
+    messages = []
+    monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(telegram_bot, "handle_message", lambda message: messages.append(message))
+
+    def fake_post(url, *, json, timeout):
+        offsets.append(json["offset"])
+        if len(offsets) == 1:
+            return SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "result": [
+                    {"update_id": 42, "message": {"text": "IU4TRM"}},
+                ]},
+            )
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(telegram_bot.requests, "post", fake_post)
+    with pytest.raises(KeyboardInterrupt):
+        telegram_bot.run()
+    assert offsets == [None, 43]
+    assert messages == [{"text": "IU4TRM"}]
 
 
 def test_atomic_json_dump():

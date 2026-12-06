@@ -238,9 +238,65 @@ Telegram API response or network errors are printed and do not stop the rest of 
 
 The personal mode remains controlled by `MY_CALLSIGN` and `TELEGRAM_CHAT_ID`. To publish continent feeds, set one or more of `TELEGRAM_EU_CHAT_ID`, `TELEGRAM_NA_CHAT_ID`, `TELEGRAM_SA_CHAT_ID`, `TELEGRAM_AF_CHAT_ID`, `TELEGRAM_AS_CHAT_ID`, or `TELEGRAM_OC_CHAT_ID`. The bot must be allowed to post in each configured channel.
 
-The HamQTH spots, DXpedition list, and solar data are loaded once per run. Each configured continent is then evaluated independently with its fixed reference coordinates; messages and optional maps go only to its configured channel. The bot remains a publisher and does not collect callsigns, accept commands, or otherwise interact with subscribers.
+The HamQTH spots, DXpedition list, and solar data are loaded once per run. Each configured continent is then evaluated independently with its fixed reference coordinates; messages and optional maps go only to its configured channel.
 
 Generated channel message labels are in English. Spot comments are forwarded as received from the DX Cluster feed.
+
+#### Private, on-demand reports
+
+The separate, continuously running `telegram_bot.py` process uses the same `TELEGRAM_BOT_TOKEN`. Send `/start` or a callsign in a private chat with the bot. Each callsign requests a current one-time report; it does not subscribe the user to automatic notifications. For automatic alerts, users can join their continent's channel separately.
+
+Reports are sent only to the requesting private chat. The service does not maintain a user registry or report history; chat history is managed by Telegram. It derives the continent from the callsign and uses fixed continental reference coordinates, not the user's actual locator. Unknown prefixes are rejected. The existing spot filters and notification priority settings apply.
+
+Run only one instance of this service for the bot token. It uses Telegram long polling and cannot run while a webhook or another polling consumer is active. The existing scheduled `main.py` monitor must continue separately for personal and channel notifications.
+
+#### Managing the macOS bot service
+
+On the configured Mac, the `org.trendhunter.telegram-bot` LaunchAgent starts at user login and restarts if it exits. The Mac must be awake and the user logged in. Its configuration is `~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist`, outside the repository; its absolute paths refer to this installation.
+
+Check its status (`state = running` means it is running):
+
+```bash
+launchctl print gui/$(id -u)/org.trendhunter.telegram-bot
+```
+
+Restart it, for example after changing the bot code or `.env`:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/org.trendhunter.telegram-bot
+```
+
+Stop it for the current login session, and start it again:
+
+```bash
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+```
+
+To keep it disabled across logins, disable it and unload it. To restore automatic startup, enable it and load it:
+
+```bash
+launchctl disable gui/$(id -u)/org.trendhunter.telegram-bot
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+
+launchctl enable gui/$(id -u)/org.trendhunter.telegram-bot
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+```
+
+`bootout` applies only when the agent is loaded; `bootstrap` applies only when it is not loaded. To inspect the logs (press Ctrl+C to stop following them):
+
+```bash
+tail -n 100 -f ~/Library/Logs/trendhunter-telegram-bot.log ~/Library/Logs/trendhunter-telegram-bot-error.log
+```
+
+To run it manually for troubleshooting, first stop the LaunchAgent as above, then:
+
+```bash
+cd "$HOME/Documents/codice/dxpedition-notifier"
+./venv/bin/python -u telegram_bot.py
+```
+
+Press Ctrl+C to stop the manual process before starting the LaunchAgent again. Never run both at once. If the project moves, update the absolute paths in the plist, validate it with `plutil -lint ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist`, then unload and reload the agent.
 
 ### CLI Usage
 
@@ -643,9 +699,65 @@ Gli errori HTTP o di rete vengono registrati senza annullare il ciclo locale.
 
 La modalità personale resta controllata da `MY_CALLSIGN` e `TELEGRAM_CHAT_ID`. Per pubblicare i feed continentali, configura uno o più ID tra `TELEGRAM_EU_CHAT_ID`, `TELEGRAM_NA_CHAT_ID`, `TELEGRAM_SA_CHAT_ID`, `TELEGRAM_AF_CHAT_ID`, `TELEGRAM_AS_CHAT_ID` e `TELEGRAM_OC_CHAT_ID`. Il bot deve avere il permesso di pubblicare in ciascun canale.
 
-Spot HamQTH, lista DXpedition e dati solari vengono caricati una sola volta per esecuzione. Ogni continente configurato viene poi elaborato indipendentemente usando le proprie coordinate di riferimento fisse; messaggi e mappe opzionali vanno solo al relativo canale. Il bot resta un publisher: non raccoglie callsign, non accetta comandi e non interagisce con gli iscritti.
+Spot HamQTH, lista DXpedition e dati solari vengono caricati una sola volta per esecuzione. Ogni continente configurato viene poi elaborato indipendentemente usando le proprie coordinate di riferimento fisse; messaggi e mappe opzionali vanno solo al relativo canale.
 
 Le etichette generate nei messaggi dei canali sono in inglese; i commenti degli spot vengono inoltrati nella lingua originale del feed.
+
+### Report su richiesta in chat privata
+
+Il processo separato sempre attivo `telegram_bot.py` usa lo stesso `TELEGRAM_BOT_TOKEN`. In chat privata l'utente può inviare `/start` oppure il proprio callsign. Ogni callsign produce un report aggiornato una tantum, senza iscrivere l'utente alle notifiche automatiche; per queste può iscriversi separatamente al canale del proprio continente.
+
+Il report viene inviato solo alla chat privata richiedente. Il servizio non mantiene un registro degli utenti né una cronologia dei report: la cronologia della chat è gestita da Telegram. Il continente è ricavato dal callsign e la propagazione usa coordinate continentali indicative, non il locator reale dell'utente. I prefissi sconosciuti vengono rifiutati. Si applicano i filtri spot e le priorità di notifica esistenti.
+
+Avviare una sola istanza del servizio per token: usa il long polling Telegram, incompatibile con un webhook o un altro processo che riceva gli aggiornamenti. Il monitor periodico `main.py` deve continuare separatamente per le notifiche personali e dei canali.
+
+### Gestione del servizio bot su macOS
+
+Su questo Mac il LaunchAgent `org.trendhunter.telegram-bot` avvia il servizio all'accesso dell'utente e lo riavvia se termina. Il Mac deve essere acceso, non in stop, e l'utente deve aver effettuato l'accesso. La configurazione è in `~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist`, fuori dal repository, e contiene i percorsi assoluti di questa installazione.
+
+Verificare lo stato (`state = running` indica che è attivo):
+
+```bash
+launchctl print gui/$(id -u)/org.trendhunter.telegram-bot
+```
+
+Riavviare, ad esempio dopo una modifica al codice del bot o a `.env`:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/org.trendhunter.telegram-bot
+```
+
+Fermare il servizio per la sessione corrente e avviarlo nuovamente:
+
+```bash
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+```
+
+Per disattivarlo anche agli accessi successivi, disabilitarlo e scaricarlo. Per ripristinare l'avvio automatico, abilitarlo e caricarlo:
+
+```bash
+launchctl disable gui/$(id -u)/org.trendhunter.telegram-bot
+launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+
+launchctl enable gui/$(id -u)/org.trendhunter.telegram-bot
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist
+```
+
+`bootout` si usa quando il servizio è caricato; `bootstrap` quando non lo è. Per consultare i log in tempo reale, interrompendo la visualizzazione con Ctrl+C:
+
+```bash
+tail -n 100 -f ~/Library/Logs/trendhunter-telegram-bot.log ~/Library/Logs/trendhunter-telegram-bot-error.log
+```
+
+Per eseguirlo manualmente durante la diagnosi, fermare prima il LaunchAgent come sopra, poi:
+
+```bash
+cd "$HOME/Documents/codice/dxpedition-notifier"
+./venv/bin/python -u telegram_bot.py
+```
+
+Premere Ctrl+C per fermare il processo manuale prima di riavviare il LaunchAgent: non eseguirli contemporaneamente. Se il progetto viene spostato, aggiornare i percorsi assoluti nel plist, verificarlo con `plutil -lint ~/Library/LaunchAgents/org.trendhunter.telegram-bot.plist`, quindi scaricare e ricaricare il servizio.
 
 ## Utilizzo CLI
 
