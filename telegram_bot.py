@@ -1,3 +1,5 @@
+import datetime
+import json
 import os
 import re
 import tempfile
@@ -7,9 +9,67 @@ import requests
 
 import main
 from qrz_lookup import QRZLookupError, resolve_qrz_locator
+from project_utils import atomic_json_dump
 
 
 CALLSIGN_PATTERN = re.compile(r"^[A-Z0-9]+(?:/[A-Z0-9]+)*$")
+ACCESS_LOG_FILE = os.path.join(main.BASE_DIR, ".bot_accesses.json")
+ACCESS_LOG_LIMIT = 10
+
+
+def _load_accesses() -> list[dict[str, str]]:
+    try:
+        with open(ACCESS_LOG_FILE, "r", encoding="utf-8") as handle:
+            accesses = json.load(handle)
+    except FileNotFoundError:
+        return []
+    if not isinstance(accesses, list) or not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("time"), str)
+        and isinstance(entry.get("callsign"), str)
+        for entry in accesses
+    ):
+        raise ValueError("invalid access log format")
+    return accesses[-ACCESS_LOG_LIMIT:]
+
+
+def _record_access(callsign: str) -> None:
+    try:
+        accesses = _load_accesses()
+        accesses.append({
+            "time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            "callsign": callsign,
+        })
+        atomic_json_dump(accesses[-ACCESS_LOG_LIMIT:], ACCESS_LOG_FILE)
+    except (OSError, ValueError) as err:
+        print(f"Warning: could not record bot access ({err}).")
+
+
+def _show_accesses(message: dict, chat_id: int) -> None:
+    sender = message.get("from")
+    sender_id = sender.get("id") if isinstance(sender, dict) else None
+    admin_id = os.getenv("TELEGRAM_ADMIN_USER_ID", "").strip()
+    if (
+        not admin_id.isascii()
+        or not admin_id.isdigit()
+        or admin_id == "0"
+        or not isinstance(sender_id, int)
+        or sender_id != chat_id
+        or str(sender_id) != admin_id
+    ):
+        _send(f"Access denied. Your private chat ID: <code>{chat_id}</code>", chat_id)
+        return
+    try:
+        accesses = _load_accesses()
+    except (OSError, ValueError) as err:
+        print(f"Warning: could not read bot access log ({err}).")
+        _send("Access log unavailable. Check the bot service log.", chat_id)
+        return
+    if not accesses:
+        _send("No report requests recorded yet.", chat_id)
+        return
+    lines = [f"{main._esc(entry['time'])} {main._esc(entry['callsign'])}" for entry in reversed(accesses)]
+    _send("<b>Last report requests (UTC)</b>\n<pre>" + "\n".join(lines) + "</pre>", chat_id)
 
 
 def _uses_configured_station_location() -> bool:
@@ -42,10 +102,14 @@ def handle_message(message: dict) -> None:
         return
 
     callsign = text.strip().upper()
+    if callsign == "/ACCESSI":
+        _show_accesses(message, chat_id)
+        return
     if callsign in {"/START", "/HELP"}:
         _send(
             "Send your amateur radio callsign for a one-time DX report. "
-            "For automatic alerts, join your continent's channel.",
+            "For automatic alerts, join your continent's channel. "
+            "The last 10 requested callsigns and times are stored for the administrator.",
             chat_id,
         )
         return
@@ -58,6 +122,7 @@ def handle_message(message: dict) -> None:
     ):
         _send("Callsign not recognized. Please send a valid amateur radio callsign.", chat_id)
         return
+    _record_access(callsign)
     continent = main.get_call_continent(callsign)
     station_locator = ""
     try:

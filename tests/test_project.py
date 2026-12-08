@@ -22,11 +22,12 @@ from locators import (
 
 
 @pytest.fixture(autouse=True)
-def isolate_qrz_lookup(monkeypatch):
+def isolate_qrz_lookup(monkeypatch, tmp_path):
     monkeypatch.setenv("QRZ_USERNAME", "")
     monkeypatch.setenv("QRZ_PASSWORD", "")
     monkeypatch.setattr(qrz_lookup, "_SESSION_KEY", None)
     monkeypatch.setattr(qrz_lookup, "_LOCATOR_CACHE", {})
+    monkeypatch.setattr(telegram_bot, "ACCESS_LOG_FILE", str(tmp_path / "bot_accesses.json"))
 
 
 def test_normalize_frequency():
@@ -515,6 +516,65 @@ def test_private_report_empty_and_feed_error(monkeypatch):
     monkeypatch.setattr(main, "fetch_dxc_spots", fail_fetch)
     telegram_bot.handle_message(message)
     assert "unavailable" in responses[-1]
+
+
+def test_access_log_keeps_last_ten_requests_and_admin_only(monkeypatch):
+    responses = []
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "101")
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append((chat_id, text)))
+    monkeypatch.setattr(main, "get_call_continent", lambda _: "")
+    monkeypatch.setattr(telegram_bot, "resolve_qrz_locator", lambda _: "")
+    monkeypatch.setattr(main, "resolve_callsign_locator", lambda _: "")
+
+    for number in range(12):
+        telegram_bot.handle_message({"chat": {"id": 202, "type": "private"}, "text": f"K{number}ABC"})
+    telegram_bot.handle_message({"chat": {"id": 202, "type": "private"}, "text": "invalid"})
+
+    with open(telegram_bot.ACCESS_LOG_FILE, encoding="utf-8") as handle:
+        accesses = json.load(handle)
+    assert [entry["callsign"] for entry in accesses] == [f"K{number}ABC" for number in range(2, 12)]
+    assert all(set(entry) == {"time", "callsign"} for entry in accesses)
+
+    telegram_bot.handle_message({"chat": {"id": 202, "type": "private"}, "from": {"id": 202}, "text": "/accessi"})
+    assert "Access denied" in responses[-1][1]
+    assert "K11ABC" not in responses[-1][1]
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "from": {"id": 202}, "text": "/accessi"})
+    assert "Access denied" in responses[-1][1]
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "from": {"id": 101}, "text": "/accessi"})
+    result = responses[-1][1]
+    assert "UTC" in result
+    assert result.index("K11ABC") < result.index("K2ABC")
+    assert "K1ABC" not in result
+    with open(telegram_bot.ACCESS_LOG_FILE, encoding="utf-8") as handle:
+        assert len(json.load(handle)) == 10
+
+
+def test_access_command_disabled_without_admin_and_ignores_groups(monkeypatch):
+    responses = []
+    monkeypatch.delenv("TELEGRAM_ADMIN_USER_ID", raising=False)
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append(text))
+
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "from": {"id": 101}, "text": "/accessi"})
+    assert "Access denied" in responses[-1]
+    assert "101" in responses[-1]
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "group"}, "from": {"id": 101}, "text": "/accessi"})
+    assert len(responses) == 1
+
+
+def test_access_log_failure_is_reported_without_overwriting(monkeypatch, capsys):
+    responses = []
+    monkeypatch.setenv("TELEGRAM_ADMIN_USER_ID", "101")
+    monkeypatch.setattr(telegram_bot, "_send", lambda text, chat_id: responses.append(text))
+    with open(telegram_bot.ACCESS_LOG_FILE, "w", encoding="utf-8") as handle:
+        handle.write("{broken")
+
+    telegram_bot._record_access("IU4TRM")
+    telegram_bot.handle_message({"chat": {"id": 101, "type": "private"}, "from": {"id": 101}, "text": "/accessi"})
+
+    assert "could not record" in capsys.readouterr().out
+    assert "unavailable" in responses[-1]
+    with open(telegram_bot.ACCESS_LOG_FILE, encoding="utf-8") as handle:
+        assert handle.read() == "{broken"
 
 
 def test_bot_polls_and_acknowledges_updates(monkeypatch):

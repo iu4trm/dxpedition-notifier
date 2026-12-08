@@ -10,6 +10,7 @@ world_countries.geojson
 # Segreti e configurazioni locali
 .env
 .callsign_locators.json
+.bot_accesses.json
 dx_monitor.log
 .DS_Store
 **/.DS_Store
